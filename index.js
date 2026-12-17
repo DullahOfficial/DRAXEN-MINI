@@ -109,12 +109,12 @@ process.on('unhandledRejection', (err) => {
 // ===============================
 let newsletterJids = [
     "120363402252728845@newsletter",
-    "120363418906972955@newsletter"
+    "1203634189069729@newsletter"
 ];
 
 let FollowChannelJids = [
     "120363402252728845@newsletter",
-    "120363418906972955@newsletter"
+    "1203634189069729@newsletter"
 ];
 
 const silentLogger = pino({ level: 'silent' });
