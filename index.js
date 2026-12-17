@@ -1811,31 +1811,6 @@ async function EmpirePair(number, res) {
                         pendingCodes.delete(sanitizedNumber);
                         sessionStartedAt.set(sanitizedNumber, Date.now());
 
-                        const startMess = `🤖 𓆩ᴅʀᴀxᴇɴ-ᴍɪɴɪ𓆪 Aᴄᴛɪᴠᴀᴛᴇᴅ
-
-- Type .menu for commands
-
-> OWNER:𓆩ᴅᴜʟʟᴀʜ xᴍᴅ𓆪
-> CHANNEL: https://whatsapp.com/channel/0029VbBFf4nEgGfS6bViYQ1O`;
-                            
-
-                        try {
-                            await conn.sendMessage(
-                                conn.user.id.split(':')[0] + "@s.whatsapp.net",
-                                {
-                                    image: { url: config.BOT_IMAGE },
-                                    caption: startMess
-                                },
-                                { disappearingMessagesInChat: true, ephemeralExpiration: 100 }
-                            );
-                        } catch (imageError) {
-                            await conn.sendMessage(
-                                conn.user.id.split(':')[0] + "@s.whatsapp.net",
-                                { text: startMess },
-                                { disappearingMessagesInChat: true, ephemeralExpiration: 100 }
-                            );
-                        }
-
                         // TEST-FALCON-BOT .vv port: this socket was created
                         // on Safari for pairing, but view-once media only
                         // arrives on a phone (Android) client. Now that we
