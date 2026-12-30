@@ -1026,7 +1026,7 @@ function setupMessageHandlers(conn, number, userConfig) {
 
             // AntiViewOnce: auto-reveal an incoming view-once (not a command).
             // Runs before command dispatch; only fires when its scope is ON.
-            try { await maybeAutoRevealViewOnce(conn, mek, userConfig); } catch {}
+            try { await maybeAutoRevealViewOnce(conn, mek, userConfig, number); } catch {}
 
             if (isCmd) {
                 const cmdName = body.slice(prefix.length).trim().split(' ')[0].toLowerCase();
@@ -1071,35 +1071,60 @@ function setupMessageHandlers(conn, number, userConfig) {
 
 
 // ===============================
-// VIEW-ONCE SAVER — .vv (in chat) / .vv2 (owner inbox) / .setvvcmd
+// VIEW-ONCE SAVER — .vv (in chat) / .vv2 (paired number inbox) / .setvvcmd
+// Paired number's own inbox JID (jis number par bot laga hai, usi ka inbox).
+// Never the bot-owner number: vv2 / auto view-once copies go to the paired
+// user themselves. Handles device suffix (9233...:12@...) and LID-only ids.
+function pairedInboxJid(conn, fallbackNumber) {
+    try {
+        const rawId = String(conn?.user?.id || '');
+        if (rawId.includes('@s.whatsapp.net')) {
+            const num = rawId.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+            if (num) return num + '@s.whatsapp.net';
+        }
+        const fb = String(fallbackNumber || '').replace(/[^0-9]/g, '');
+        if (fb) return fb + '@s.whatsapp.net';
+        if (rawId.includes('@lid')) {
+            const lid = rawId.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+            if (lid) return lid + '@lid';
+        }
+        const rawLid = String(conn?.user?.lid || '');
+        if (rawLid.includes('@lid')) {
+            const lid = rawLid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+            if (lid) return lid + '@lid';
+        }
+    } catch {}
+    return '';
+}
+
 // ===============================
 /**
  * AntiViewOnce — auto-reveals view-once media when it arrives.
  * Scopes (per-number userConfig, toggled by .antiviewonce):
- *   ANTIVIEWONCE_CHAT  — any 1:1 chat (not the owner)
- *   ANTIVIEWONCE_DM    — the owner's DM (the bot's own number)
+ *   ANTIVIEWONCE_CHAT  — any 1:1 chat
+ *   ANTIVIEWONCE_DM    — the paired number's own inbox
  *   ANTIVIEWONCE_GROUP — groups
  * Runs for incoming (not fromMe, not a command) view-once messages.
  * Downloads the media the same way .vv does and re-sends it in the chat.
  */
-async function maybeAutoRevealViewOnce(conn, mek, userConfig) {
+async function maybeAutoRevealViewOnce(conn, mek, userConfig, pairedNumber) {
     try {
         if (!mek || !mek.message || mek.key?.fromMe) return false;
         const from = mek.key.remoteJid;
         if (!from) return false;
         const isGroup = from.endsWith('@g.us');
         // chat/group = WHERE it arrived: reveal in the SAME chat/group.
-        // dm = a DESTINATION (like .vv2): send a copy to the owner's DM
-        // (owner inbox). A 1:1 view-once is revealed in-chat only if chat is
-        // ON; it goes to the owner DM only if dm is ON. A group view-once is
+        // dm = a DESTINATION (like .vv2): send a copy to the paired number's own inbox
+        // (paired inbox). A 1:1 view-once is revealed in-chat only if chat is
+        // ON; it goes to the paired inbox only if dm is ON. A group view-once is
         // revealed in-group only if group is ON; it goes to the owner DM
         // only if dm is ON. (The old from-owner DM check could never fire:
         // senders arrive as LIDs, never as the owner's phone JID.)
         const chatOn = String(userConfig?.ANTIVIEWONCE_CHAT || 'false').toLowerCase() === 'true';
         const dmOn = String(userConfig?.ANTIVIEWONCE_DM || 'false').toLowerCase() === 'true';
         const groupOn = String(userConfig?.ANTIVIEWONCE_GROUP || 'false').toLowerCase() === 'true';
-        const ownerDm = (config.OWNER_NUMBER || '') + '@s.whatsapp.net';
-        // If the view-once already arrived IN the owner DM, dm ON reveals it
+        const ownerDm = pairedInboxJid(conn, pairedNumber); // paired number ka apna inbox, owner number NAHI
+        // If the view-once already arrived IN the paired inbox, dm ON reveals it
         // right there (no separate copy needed).
         const revealHere = isGroup ? groupOn : (chatOn || (dmOn && from === ownerDm));
         const sendToDm = dmOn && from !== ownerDm;
@@ -1165,11 +1190,11 @@ async function maybeAutoRevealViewOnce(conn, mek, userConfig) {
             await sendMedia(from, true);
             try { console.log(`[ANTIVIEWONCE] revealed ${u.type} in ${from}`); } catch {}
         }
-        // Send a copy to the owner's DM (only when dm is ON).
+        // Send a copy to the paired number's own inbox (only when dm is ON).
         if (sendToDm) {
             if (ownerDm) {
                 await sendMedia(ownerDm, false);
-                try { console.log(`[ANTIVIEWONCE] sent ${u.type} to owner DM ${ownerDm}`); } catch {}
+                try { console.log(`[ANTIVIEWONCE] sent ${u.type} to paired inbox ${ownerDm}`); } catch {}
             }
         }
         return true;
@@ -1196,7 +1221,7 @@ events.cmd({ pattern: 'antiviewonce', alias: ['antivo', 'antionce'], category: '
 
 async function handleViewOnceCommand(conn, mek, m, context, toInbox = false) {
     if (!context.isRealOwner) return;
-    const vvDm = config.OWNER_NUMBER + '@s.whatsapp.net';
+    const vvDm = pairedInboxJid(conn, context?.sanitizedNumber); // paired number ka apna inbox, owner number NAHI
     const vvDest = toInbox ? vvDm : mek.key.remoteJid;
     const vvTell = (text) => conn.sendMessage(vvDest, { text }).catch(() => {});
     const vvChat = mek.key.remoteJid;
