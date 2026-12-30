@@ -686,8 +686,27 @@ async function handleStatus(conn, number, mek, fallbackConfig) {
         const viewKey = (!mek.key.participant && mek.key.participantAlt)
             ? { ...mek.key, participant: mek.key.participantAlt }
             : mek.key;
-        await conn.readMessages([viewKey]);
-        console.log(`[AutoStatus] viewed status of ${statusParticipant || '?'}`);
+        // Round 3 (2026-12-30): readMessages() checks the bot number's
+        // read-receipt privacy and sends type 'read-self' when blue ticks
+        // are not set to everyone — a read-self receipt NEVER shows in
+        // the poster's status viewers. Logs proved statuses arrive and
+        // readMessages resolves, yet no viewer entry appears. Send the
+        // status receipt directly with type 'read' (same node shape
+        // Baileys builds, participant = original/alt-normalised key).
+        let readReceipts = 'unknown';
+        try {
+            if (!conn.__privacyCache || Date.now() - conn.__privacyCache.at > 600000) {
+                const ps = await conn.fetchPrivacySettings(true).catch(() => null);
+                conn.__privacyCache = { at: Date.now(), readreceipts: ps && ps.readreceipts };
+            }
+            readReceipts = conn.__privacyCache.readreceipts || 'unknown';
+        } catch (e) {}
+        if (typeof conn.sendReceipt === 'function') {
+            await conn.sendReceipt('status@broadcast', viewKey.participant, [viewKey.id], 'read');
+        } else {
+            await conn.readMessages([viewKey]);
+        }
+        console.log(`[AutoStatus] viewed status of ${statusParticipant || '?'} receipt=read readreceipts=${readReceipts}`);
     } catch (e) {
         viewedStatusIds.delete(statusDedupKey);
         console.log(`[AutoStatus] view failed for ${statusParticipant || '?'}: ${e.message}`);
