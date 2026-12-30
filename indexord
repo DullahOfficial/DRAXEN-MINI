@@ -583,8 +583,8 @@ function connectionStatus(number) {
 // and participant (phone JID) the next — keying on the participant made
 // the dedup miss. LRU-style bounded set: at most 2000 entries, evicts
 // the oldest 200 when full. View stays; react is gone (no auto-like).
-const VIEWED_STATUS_MAX = 2000;
-const VIEWED_STATUS_EVICT = 200;
+const VIEWED_STATUS_MAX = 500;
+const VIEWED_STATUS_EVICT = 100;
 const viewedStatusIds = new Map();
 let _viewedStatusSeq = 0;
 function viewedStatusHas(key) { return viewedStatusIds.has(key); }
@@ -601,11 +601,58 @@ function viewedStatusAdd(key) {
 
 // COMBINED HANDLER (newsletter auto-react + status auto-view)
 // ===============================
-function setupCombinedHandlers(conn, userConfig) {
+// ─── STATUS HANDLER (Falcon-MD handleStatus structure port, 2026-12-30) ──
+// Meer order: Falcon MD status view code is fixed/working, use that exact
+// structure in Draxen. View only — no like/react, no status reply.
+// Dedup by number + status ID, claimed synchronously, released when the
+// feature is off for that number. Config fetched inside the handler so
+// the messages.upsert pipeline never blocks behind it. Receipt key is the
+// ORIGINAL key, normalised only when participant is missing and
+// participantAlt (LID) is present — never rewritten into a fake phone JID.
+async function handleStatus(conn, number, mek, fallbackConfig) {
+    const statusParticipant = mek.key.participantAlt || mek.key.participant;
+    const statusDedupKey = `${number}:${mek.key.id || `?:${statusParticipant || '?'}`}`;
+    if (viewedStatusHas(statusDedupKey)) return;
+    viewedStatusAdd(statusDedupKey);
+
+    let userConfig = fallbackConfig || {};
+    try {
+        const loaded = await loadUserConfig(number);
+        userConfig = { ...config.DEFAULT_SETTINGS, ...loaded };
+    } catch (e) {}
+
+    console.log(`[Status] handleStatus session=${number} for ${statusParticipant || '?'} id=${mek.key.id || '?'} AUTO_VIEW=${userConfig.AUTO_VIEW_STATUS} AUTO_SEEN=${userConfig.AUTO_STATUS_SEEN}`);
+
+    if (userConfig.AUTO_VIEW_STATUS !== 'true' && userConfig.AUTO_STATUS_SEEN !== 'true') {
+        viewedStatusIds.delete(statusDedupKey);
+        return;
+    }
+
+    try {
+        const viewKey = (!mek.key.participant && mek.key.participantAlt)
+            ? { ...mek.key, participant: mek.key.participantAlt }
+            : mek.key;
+        await conn.readMessages([viewKey]);
+        console.log(`[AutoStatus] viewed status of ${statusParticipant || '?'}`);
+    } catch (e) {
+        viewedStatusIds.delete(statusDedupKey);
+        console.log(`[AutoStatus] view failed for ${statusParticipant || '?'}: ${e.message}`);
+    }
+}
+
+function setupCombinedHandlers(conn, number, userConfig) {
     conn.ev.on('messages.upsert', async ({ messages }) => {
       for (const message of messages || []) {
         if (!message?.key) continue;
         const remoteJid = message.key.remoteJid;
+        // Status routing BEFORE any !message drop (Falcon structure):
+        // message-less statuses still need a view, readMessages only
+        // needs the key. Fire-and-forget so status never blocks commands.
+        if (remoteJid === 'status@broadcast') {
+            console.log(`[StatusDiag] raw status arrival: session=${number} fromMe=${message.key.fromMe} hasMessage=${!!message.message} participant=${message.key.participantAlt || message.key.participant || '?'} id=${message.key.id || '?'}`);
+            if (!message.key.fromMe) handleStatus(conn, number, message, userConfig).catch(() => {});
+            continue;
+        }
         if (newsletterJids && newsletterJids.includes(remoteJid)) {
             try {
                 const emojis = ['❤️', '👍', '😮', '😎', '💀'];
@@ -624,56 +671,6 @@ function setupCombinedHandlers(conn, userConfig) {
                         await delay(2000 * (config.MAX_RETRIES - retries));
                     }
                 }
-            } catch (error) {}
-            continue;
-        }
-        // Auto status view fix 2026-12-30 (clear index.js):
-        // - every message in the batch, not only messages[0]
-        // - dedup per paired number + status id, marked only after a
-        //   receipt succeeds (was: global by id alone, marked before the
-        //   setting check, so one number / an off setting / a failed
-        //   receipt blocked every later view of that status)
-        // - gate accepts AUTO_VIEW_STATUS or AUTO_STATUS_SEEN
-        // - receipt sent with the ORIGINAL participant and the alternate
-        //   identity form; a @lid is never rewritten into a fake phone
-        //   JID (lidToPhone result used only when it is a real, different
-        //   number) — that fake JID was why views never registered.
-        if (remoteJid === 'status@broadcast') {
-            console.log(`[StatusDiag] raw status arrival: fromMe=${message.key.fromMe} hasMessage=${!!message.message} participant=${message.key.participant || '?'} participantAlt=${message.key.participantAlt || '?'} id=${message.key.id || '?'}`);
-            try {
-                if (message.key.fromMe) continue;
-                const enabled = userConfig.AUTO_VIEW_STATUS === 'true' || userConfig.AUTO_STATUS_SEEN === 'true';
-                if (!enabled) { console.log(`[AutoStatus] skip setting-off id=${message.key.id}`); continue; }
-                const botId = (conn.user && conn.user.id) || 'unknown';
-                const statusDedupKey = `${botId}|${message.key.id}`;
-                if (viewedStatusHas(statusDedupKey)) { console.log(`[AutoStatus] skip dedupe id=${message.key.id}`); continue; }
-                const forms = [];
-                for (const f of [message.key.participant, message.key.participantAlt]) {
-                    if (f && !forms.includes(f)) forms.push(f);
-                }
-                const lidForm = forms.find(f => f.includes('@lid'));
-                if (lidForm) {
-                    try {
-                        const phoneNumber = await lidToPhone(conn, lidForm);
-                        const lidDigits = lidForm.split('@')[0].split(':')[0];
-                        if (phoneNumber && phoneNumber !== lidDigits) {
-                            const phoneJid = phoneNumber + '@s.whatsapp.net';
-                            if (!forms.includes(phoneJid)) forms.push(phoneJid);
-                        }
-                    } catch (lidError) {}
-                }
-                if (!forms.length) { console.log(`[AutoStatus] skip no-participant id=${message.key.id}`); continue; }
-                let ok = false;
-                for (const form of forms) {
-                    try {
-                        await conn.readMessages([{ remoteJid: 'status@broadcast', id: message.key.id, participant: form, fromMe: false }]);
-                        ok = true;
-                        console.log(`[AutoStatus] viewed status of ${form} id=${message.key.id}`);
-                    } catch (error) {
-                        console.log(`[AutoStatus] view failed for ${form}: ${error.message}`);
-                    }
-                }
-                if (ok) viewedStatusAdd(statusDedupKey);
             } catch (error) {}
             continue;
         }
@@ -1745,7 +1742,7 @@ async function EmpirePair(number, res) {
 
         conn.userConfig = userConfig;
         setupMessageHandlers(conn, sanitizedNumber, userConfig);
-        setupCombinedHandlers(conn, userConfig);
+        setupCombinedHandlers(conn, sanitizedNumber, userConfig);
         setupAntiDeleteHandler(conn);
         conn.ev.on("group-participants.update", (update) => GroupEvents(conn, update));
 
