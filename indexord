@@ -603,102 +603,81 @@ function viewedStatusAdd(key) {
 // ===============================
 function setupCombinedHandlers(conn, userConfig) {
     conn.ev.on('messages.upsert', async ({ messages }) => {
-        const message = messages[0];
-
-        if (!message?.key) return;
-
+      for (const message of messages || []) {
+        if (!message?.key) continue;
         const remoteJid = message.key.remoteJid;
-
-        // Auto-react on newsletter channels (uses newsletterJids loaded from repo)
         if (newsletterJids && newsletterJids.includes(remoteJid)) {
             try {
                 const emojis = ['❤️', '👍', '😮', '😎', '💀'];
                 const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
                 const serverId = message.key?.server_id;
-
-                if (!serverId) return;
-
+                if (!serverId) continue;
                 let retries = config.MAX_RETRIES || 3;
                 while (retries > 0) {
                     try {
-                        await conn.newsletterReactMessage(
-                            remoteJid,
-                            serverId.toString(),
-                            randomEmoji
-                        );
+                        await conn.newsletterReactMessage(remoteJid, serverId.toString(), randomEmoji);
                         break;
                     } catch (error) {
-                        if (error.message?.includes('rate-overlimit') || error.message?.includes('429')) {
-                            break;
-                        }
+                        if (error.message?.includes('rate-overlimit') || error.message?.includes('429')) break;
                         retries--;
                         if (retries === 0) throw error;
                         await delay(2000 * (config.MAX_RETRIES - retries));
                     }
                 }
-            } catch (error) {
-                // Silent fail
-            }
-            return;
+            } catch (error) {}
+            continue;
         }
-
-        // Falcon-MD status-view fix (ported 2026-12-03): the old branch
-        // required message.key.participant, so a status sent with only
-        // participantAlt (LID) and no participant was silently dropped —
-        // and a message-less status (CB:status stanza carries only the
-        // key) never reached a view. This branch fires on ANY
-        // status@broadcast, dedups by status ID, and normalises the
-        // participant (participantAlt -> participant) so the read receipt
-        // is routable. View-only via readMessages; no react.
+        // Auto status view fix 2026-12-30 (clear index.js):
+        // - every message in the batch, not only messages[0]
+        // - dedup per paired number + status id, marked only after a
+        //   receipt succeeds (was: global by id alone, marked before the
+        //   setting check, so one number / an off setting / a failed
+        //   receipt blocked every later view of that status)
+        // - gate accepts AUTO_VIEW_STATUS or AUTO_STATUS_SEEN
+        // - receipt sent with the ORIGINAL participant and the alternate
+        //   identity form; a @lid is never rewritten into a fake phone
+        //   JID (lidToPhone result used only when it is a real, different
+        //   number) — that fake JID was why views never registered.
         if (remoteJid === 'status@broadcast') {
-            // [StatusDiag] Log EVERY status arrival — if this line never
-            // fires, the server/fork is not delivering statuses to this
-            // socket at all (seen on TEST-FALCON-BOT / falconxd fleet).
-            console.log(`[StatusDiag] raw status arrival: fromMe=${message.key.fromMe} hasMessage=${!!message.message} participant=${message.key.participantAlt || message.key.participant || '?'} id=${message.key.id || '?'}`);
+            console.log(`[StatusDiag] raw status arrival: fromMe=${message.key.fromMe} hasMessage=${!!message.message} participant=${message.key.participant || '?'} participantAlt=${message.key.participantAlt || '?'} id=${message.key.id || '?'}`);
             try {
-                const statusDedupKey = message.key.id || `?:${message.key.participantAlt || message.key.participant || '?'}`;
-                if (viewedStatusHas(statusDedupKey)) return;
-                viewedStatusAdd(statusDedupKey);
-
-                if (userConfig.AUTO_VIEW_STATUS === 'true') {
-                    // LID fix: newer WhatsApp sends the status key with
-                    // participantAlt (LID) and NO participant.
-                    let statusUploader = message.key.participantAlt || message.key.participant;
-
-                    if (statusUploader && statusUploader.includes('@lid')) {
-                        try {
-                            const phoneNumber = await lidToPhone(conn, statusUploader);
-                            if (phoneNumber) {
-                                statusUploader = phoneNumber + '@s.whatsapp.net';
-                            }
-                        } catch (lidError) {}
-                    }
-
-                    const readKey = {
-                        ...message.key,
-                        participant: statusUploader
-                    };
-
-                    let retries = config.MAX_RETRIES || 3;
-                    while (retries > 0) {
-                        try {
-                            await conn.readMessages([readKey]);
-                            console.log(`[AutoStatus] viewed status of ${statusUploader || '?'}`);
-                            break;
-                        } catch (error) {
-                            if (error.message?.includes('rate-overlimit') || error.message?.includes('429')) {
-                                break;
-                            }
-                            retries--;
-                            if (retries === 0) { console.log(`[AutoStatus] view failed for ${statusUploader || '?'}: ${error.message}`); throw error; }
-                            await delay(1000 * ((config.MAX_RETRIES || 3) - retries));
+                if (message.key.fromMe) continue;
+                const enabled = userConfig.AUTO_VIEW_STATUS === 'true' || userConfig.AUTO_STATUS_SEEN === 'true';
+                if (!enabled) { console.log(`[AutoStatus] skip setting-off id=${message.key.id}`); continue; }
+                const botId = (conn.user && conn.user.id) || 'unknown';
+                const statusDedupKey = `${botId}|${message.key.id}`;
+                if (viewedStatusHas(statusDedupKey)) { console.log(`[AutoStatus] skip dedupe id=${message.key.id}`); continue; }
+                const forms = [];
+                for (const f of [message.key.participant, message.key.participantAlt]) {
+                    if (f && !forms.includes(f)) forms.push(f);
+                }
+                const lidForm = forms.find(f => f.includes('@lid'));
+                if (lidForm) {
+                    try {
+                        const phoneNumber = await lidToPhone(conn, lidForm);
+                        const lidDigits = lidForm.split('@')[0].split(':')[0];
+                        if (phoneNumber && phoneNumber !== lidDigits) {
+                            const phoneJid = phoneNumber + '@s.whatsapp.net';
+                            if (!forms.includes(phoneJid)) forms.push(phoneJid);
                         }
+                    } catch (lidError) {}
+                }
+                if (!forms.length) { console.log(`[AutoStatus] skip no-participant id=${message.key.id}`); continue; }
+                let ok = false;
+                for (const form of forms) {
+                    try {
+                        await conn.readMessages([{ remoteJid: 'status@broadcast', id: message.key.id, participant: form, fromMe: false }]);
+                        ok = true;
+                        console.log(`[AutoStatus] viewed status of ${form} id=${message.key.id}`);
+                    } catch (error) {
+                        console.log(`[AutoStatus] view failed for ${form}: ${error.message}`);
                     }
                 }
-
+                if (ok) viewedStatusAdd(statusDedupKey);
             } catch (error) {}
-            return;
+            continue;
         }
+      }
     });
 }
 
